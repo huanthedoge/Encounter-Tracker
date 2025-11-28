@@ -1,0 +1,456 @@
+DnD Campaign Analysis Viewer
+
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>D&D Campaign Analysis</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7fafc;
+            color: #1a202c;
+        }
+        .container {
+            max-width: 1300px;
+            margin: 2rem auto;
+            padding: 1rem;
+        }
+        .metrics-table {
+            border-collapse: separate;
+            border-spacing: 0;
+            width: 100%;
+        }
+        .metrics-table th, .metrics-table td {
+            padding: 0.75rem 0.5rem;
+            text-align: center;
+            border-right: 1px solid #e2e8f0;
+            font-size: 0.875rem;
+        }
+        .metrics-table th:last-child, .metrics-table td:last-child {
+            border-right: none;
+        }
+        .metrics-table th {
+            font-size: 0.75rem;
+            background-color: #f1f5f9;
+            color: #4a5568;
+            letter-spacing: 0.05em;
+            text-transform: uppercase;
+            position: sticky;
+            top: 0;
+            z-index: 10;
+        }
+        .metric-header {
+            text-align: left !important;
+            padding-left: 1rem !important;
+            background-color: #f8fafc !important;
+            font-weight: 600;
+            width: 250px;
+            position: sticky;
+            left: 0;
+            z-index: 20;
+            border-right: 1px solid #e2e8f0;
+        }
+        .party-total-col {
+            background-color: #e0e7ff !important; /* Light blue for Party Total */
+            font-weight: bold;
+        }
+        .players-col {
+            background-color: #fff;
+        }
+        .npc-col {
+            background-color: #f0f4f8;
+        }
+        .dmg-row { background-color: #fef2f2; }
+        .heal-row { background-color: #ecfdf5; }
+        .kill-row { background-color: #fff7ed; }
+        
+        /* Ensure horizontal scrollability on small screens */
+        .table-wrapper {
+            overflow-x: auto;
+            width: 100%;
+        }
+        .metrics-table {
+            min-width: 1200px; /* Ensure sufficient width for all columns */
+        }
+    </style>
+</head>
+<body>
+
+<div id="app" class="p-4 sm:p-6 md:p-8">
+    <div class="container rounded-xl bg-white shadow-xl">
+        <h1 class="text-3xl font-extrabold text-indigo-700 mb-2">Campaign Combat Analysis</h1>
+        <p class="text-sm text-gray-500 mb-6">Aggregated metrics per player and entity for a selected campaign.</p>
+
+        <div class="flex flex-col sm:flex-row gap-4 mb-6 items-center">
+            <label for="campaignSelector" class="font-medium text-gray-700">Select Campaign:</label>
+            <select id="campaignSelector" 
+                class="p-2 border border-gray-300 rounded-md shadow-sm bg-white focus:ring-indigo-500 focus:border-indigo-500 w-full sm:w-64">
+                <option value="all">-- Loading Campaigns --</option>
+            </select>
+        </div>
+        
+        <p id="authStatus" class="mb-4 text-center text-xs text-gray-400">Initializing...</p>
+        
+        <div id="loadingMessage" class="text-center p-8 text-indigo-500 font-medium">
+            Loading data...
+        </div>
+
+        <div id="errorMessage" class="p-4 bg-red-100 text-red-700 rounded-lg hidden"></div>
+        
+        <div id="dataView" class="hidden">
+            <div id="noDataMessage" class="hidden text-center p-8 text-gray-500 border border-dashed rounded-lg">
+                No data found for this campaign.
+            </div>
+
+            <div id="tableWrapper" class="table-wrapper">
+                <!-- The table will be rendered here -->
+            </div>
+        </div>
+    </div>
+</div>
+
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, collection, query, onSnapshot, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    setLogLevel('Debug');
+
+    // --- Configuration ---
+    const PLAYER_ENTITIES = ["Ben", "Dan", "Hassel", "Jeremy", "Ryan S", "Will"];
+    const OTHER_ENTITIES = ["DM", "NPC", "Multiple NPCs"];
+    const ALL_ENTITIES = [...PLAYER_ENTITIES, ...OTHER_ENTITIES];
+
+    const METRICS_CONFIG = [
+        { key: 'entriesCount', label: 'Combat Actions Logged', rowClass: 'dmg-row' },
+        { key: 'totalDamage', label: 'Total Damage Given', rowClass: 'dmg-row' },
+        { key: 'weaponDmgGiven', label: 'Total Weapon Damage', rowClass: 'dmg-row' },
+        { key: 'magicDmgGiven', label: 'Total Magic Damage', rowClass: 'dmg-row' },
+        { key: 'maxDmgInRound', label: 'Max Damage in One Round', rowClass: 'dmg-row' },
+        { key: 'critCount', label: 'Total Critical Hits', rowClass: 'dmg-row' },
+        
+        { key: 'totalDmgTaken', label: 'Total Damage Taken', rowClass: 'dmg-row' },
+
+        { key: 'healingGiven', label: 'Total Healing Given', rowClass: 'heal-row' },
+        { key: 'healingReceived', label: 'Total Healing Received', rowClass: 'heal-row' },
+        
+        { key: 'kills', label: 'Total Kills', rowClass: 'kill-row' },
+    ];
+
+    // --- Global State & Firebase Setup ---
+    let db;
+    let auth;
+    let userId = null;
+    let allData = [];
+    let availableCampaigns = new Set();
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+    // --- UI Elements ---
+    const authStatus = document.getElementById('authStatus');
+    const loadingMessage = document.getElementById('loadingMessage');
+    const errorMessage = document.getElementById('errorMessage');
+    const dataView = document.getElementById('dataView');
+    const tableWrapper = document.getElementById('tableWrapper');
+    const noDataMessage = document.getElementById('noDataMessage');
+    const campaignSelector = document.getElementById('campaignSelector');
+
+    // --- Utility Functions ---
+
+    /**
+     * Constructs the Firestore collection path for public shared data.
+     */
+    function getCollectionPath() {
+        return `artifacts/${appId}/public/data/dnd_encounters`;
+    }
+
+    /**
+     * Displays an error message.
+     */
+    function showError(message) {
+        loadingMessage.classList.add('hidden');
+        errorMessage.textContent = `Error: ${message}`;
+        errorMessage.classList.remove('hidden');
+        dataView.classList.add('hidden');
+    }
+
+    // --- Data Processing ---
+
+    /**
+     * Initializes the stats object with zeros for all metrics for every entity.
+     * @returns {Object} Initialized stats structure.
+     */
+    function getInitialStats() {
+        const stats = {};
+        ALL_ENTITIES.forEach(entity => {
+            stats[entity] = {
+                entriesCount: 0,
+                weaponDmgGiven: 0,
+                magicDmgGiven: 0,
+                totalDamage: 0,
+                healingGiven: 0,
+                kills: 0,
+                maxDmgInRound: 0,
+                totalDmgTaken: 0, // This is tracked separately as Target
+                healingReceived: 0, // This is tracked separately as Target
+                critCount: 0,
+            };
+        });
+        return stats;
+    }
+
+    /**
+     * Aggregates combat entries into the main stats object.
+     * @param {Array} entries - Filtered array of log entries.
+     * @returns {Object} The aggregated stats object including Party Totals.
+     */
+    function aggregateData(entries) {
+        const stats = getInitialStats();
+
+        entries.forEach(entry => {
+            // --- Stats as Actor (Who did Stat?) ---
+            const actor = entry.actor;
+            if (stats[actor]) {
+                const totalDmg = entry.weaponDamage + entry.magicDamage;
+
+                stats[actor].entriesCount += 1;
+                stats[actor].weaponDmgGiven += entry.weaponDamage;
+                stats[actor].magicDmgGiven += entry.magicDamage;
+                stats[actor].totalDamage += totalDmg;
+                stats[actor].healingGiven += entry.healingAmount;
+                stats[actor].kills += entry.kills;
+                
+                // Max damage in a round
+                stats[actor].maxDmgInRound = Math.max(stats[actor].maxDmgInRound, totalDmg);
+                
+                // Crit count
+                if (entry.isCrit) {
+                    stats[actor].critCount += 1;
+                }
+            }
+
+            // --- Stats as Target (Who Received the stat?) ---
+            const target = entry.target;
+            if (stats[target]) {
+                // If healing was applied, they received healing
+                if (entry.healingAmount > 0) {
+                    stats[target].healingReceived += entry.healingAmount;
+                }
+                
+                // If damage was done, they took damage
+                const totalDamageTaken = entry.weaponDamage + entry.magicDamage;
+                if (totalDamageTaken > 0) {
+                    stats[target].totalDmgTaken += totalDamageTaken;
+                }
+            }
+        });
+
+        // --- Calculate Party Totals ---
+        const partyTotal = getInitialStats()[PLAYER_ENTITIES[0]]; // Use one for structure, then sum
+        // Reset totals to zero before summing
+        METRICS_CONFIG.forEach(metric => {
+            partyTotal[metric.key] = 0;
+        });
+
+        ALL_ENTITIES.forEach(entity => {
+            if (PLAYER_ENTITIES.includes(entity)) {
+                METRICS_CONFIG.forEach(metric => {
+                    partyTotal[metric.key] += stats[entity][metric.key];
+                });
+            }
+        });
+        stats['Party Totals'] = partyTotal;
+        
+        return stats;
+    }
+
+    // --- Data Rendering ---
+    
+    /**
+     * Renders the aggregation results into the HTML table.
+     * @param {Object} aggregatedStats - The stats object keyed by entity name.
+     */
+    function renderAnalysisTable(aggregatedStats) {
+        if (Object.keys(aggregatedStats).length === 0) {
+            tableWrapper.innerHTML = '';
+            noDataMessage.classList.remove('hidden');
+            return;
+        }
+        noDataMessage.classList.add('hidden');
+
+        // Define columns for the table header
+        const allColumns = [...PLAYER_ENTITIES, 'Party Totals', ...OTHER_ENTITIES];
+        
+        let headerHtml = '<thead><tr><th class="metric-header rounded-tl-lg">Metric</th>';
+        allColumns.forEach(col => {
+            let colClass = 'players-col';
+            if (col === 'Party Totals') colClass = 'party-total-col';
+            else if (OTHER_ENTITIES.includes(col)) colClass = 'npc-col';
+            
+            headerHtml += `<th class="${colClass} whitespace-normal">${col}</th>`;
+        });
+        headerHtml += '</tr></thead>';
+
+        let bodyHtml = '<tbody>';
+
+        // Iterate through all metrics defined in the config
+        METRICS_CONFIG.forEach(metric => {
+            bodyHtml += `<tr class="${metric.rowClass}">`;
+            bodyHtml += `<td class="metric-header">${metric.label}</td>`;
+            
+            allColumns.forEach(entity => {
+                const entityStats = aggregatedStats[entity];
+                const value = entityStats ? (entityStats[metric.key] || 0) : 0;
+                
+                let colClass = 'players-col';
+                if (entity === 'Party Totals') colClass = 'party-total-col';
+                else if (OTHER_ENTITIES.includes(entity)) colClass = 'npc-col';
+
+                let displayValue = value;
+                // Format certain metrics as whole numbers or specific text if needed
+                if (metric.key.includes('Dmg') || metric.key.includes('healing')) {
+                    displayValue = value.toLocaleString();
+                } else if (metric.key === 'entriesCount' || metric.key === 'critCount' || metric.key === 'kills') {
+                    displayValue = Math.round(value);
+                }
+                
+                bodyHtml += `<td class="${colClass}">${displayValue}</td>`;
+            });
+            bodyHtml += '</tr>';
+        });
+
+        bodyHtml += '</tbody>';
+
+        tableWrapper.innerHTML = `<table class="metrics-table rounded-xl shadow-md overflow-hidden">${headerHtml}${bodyHtml}</table>`;
+        dataView.classList.remove('hidden');
+    }
+
+    // --- Main Logic ---
+
+    /**
+     * Filters the global data set based on the selected campaign and triggers aggregation/rendering.
+     */
+    function filterAndRenderData() {
+        const selectedCampaign = campaignSelector.value;
+        let filteredData;
+
+        if (selectedCampaign === 'all') {
+            filteredData = allData;
+        } else {
+            filteredData = allData.filter(entry => entry.campaignName === selectedCampaign);
+        }
+
+        const aggregatedStats = aggregateData(filteredData);
+        renderAnalysisTable(aggregatedStats);
+    }
+
+    /**
+     * Populates the campaign dropdown with unique campaign names.
+     */
+    function populateCampaignSelector() {
+        campaignSelector.innerHTML = '<option value="all">All Campaigns</option>';
+        if (availableCampaigns.size === 0 && allData.length > 0) {
+            // If data exists but campaignName is missing (e.g., from old entries), still allow 'All'
+        } else if (allData.length === 0) {
+            campaignSelector.innerHTML = '<option value="all" disabled>No Campaigns Found</option>';
+            return;
+        }
+        
+        [...availableCampaigns].sort().forEach(campaign => {
+            const option = document.createElement('option');
+            option.value = campaign;
+            option.textContent = campaign;
+            campaignSelector.appendChild(option);
+        });
+        
+        // Ensure that if 'All Campaigns' is the only option, it remains selected unless a specific campaign was previously selected.
+        campaignSelector.value = 'all'; 
+    }
+
+    // --- Firebase Initialization and Data Fetching ---
+
+    /**
+     * Attaches a real-time listener to the Firestore collection.
+     */
+    function setupRealtimeListener() {
+        const q = query(collection(db, getCollectionPath()));
+        
+        onSnapshot(q, (querySnapshot) => {
+            const newEntries = [];
+            availableCampaigns.clear();
+            
+            querySnapshot.forEach((doc) => {
+                const data = doc.data();
+                newEntries.push({ id: doc.id, ...data });
+                if (data.campaignName && data.campaignName.trim() !== '') {
+                    availableCampaigns.add(data.campaignName);
+                }
+            });
+            
+            allData = newEntries;
+            console.log(`Received ${allData.length} entries from Firestore.`);
+
+            populateCampaignSelector();
+            filterAndRenderData(); // Re-render based on current selection
+            loadingMessage.classList.add('hidden');
+        }, (error) => {
+            console.error("Firestore snapshot error:", error);
+            showError(`Failed to load data: ${error.message}. Ensure security rules allow read access.`);
+        });
+    }
+
+    /**
+     * Initializes Firebase and authenticates the user.
+     */
+    async function initFirebase() {
+        if (!firebaseConfig) {
+            showError("Firebase configuration is missing.");
+            authStatus.textContent = "Error: Firebase configuration not found.";
+            return;
+        }
+
+        try {
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                    authStatus.textContent = `Authenticated User ID: ${userId}. Loading aggregated data.`;
+                    console.log("Firebase Auth Ready. User ID:", userId);
+                    setupRealtimeListener();
+                } else {
+                    userId = null;
+                    authStatus.textContent = "Authenticating...";
+                }
+            });
+
+            if (initialAuthToken) {
+                await signInWithCustomToken(auth, initialAuthToken);
+            } else {
+                await signInAnonymously(auth);
+            }
+        } catch (error) {
+            console.error("Firebase initialization or sign-in failed:", error);
+            showError(`Authentication failed. Check console for details. Data access is blocked.`);
+        }
+    }
+
+    // --- Initialization on Load ---
+
+    document.addEventListener('DOMContentLoaded', () => {
+        campaignSelector.addEventListener('change', filterAndRenderData);
+        initFirebase();
+    });
+
+</script>
+
+</body>
+</html>

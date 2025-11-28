@@ -1,0 +1,332 @@
+D&D Encounter Data Viewer
+
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>D&D Encounter Data Viewer</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7fafc;
+            color: #1a202c;
+        }
+        .container {
+            max-width: 1200px;
+            margin: 2rem auto;
+            padding: 1rem;
+        }
+        .data-table th, .data-table td {
+            padding: 0.75rem 0.5rem;
+            text-align: left;
+            white-space: nowrap; /* Prevent wrapping in cells */
+        }
+        .data-table th {
+            cursor: pointer;
+            position: sticky;
+            top: 0;
+            background-color: #e2e8f0;
+            user-select: none;
+        }
+        /* Mobile optimization: make it horizontally scrollable */
+        @media (max-width: 768px) {
+            .table-wrapper {
+                overflow-x: auto;
+            }
+            .data-table {
+                min-width: 1100px; /* Ensure sufficient width */
+            }
+        }
+    </style>
+</head>
+<body>
+
+<div id="app" class="p-4 sm:p-6 md:p-8">
+    <div class="container rounded-xl bg-white shadow-xl">
+        <h1 class="text-3xl font-extrabold text-indigo-700 mb-2">Encounter Stats Log</h1>
+        <p class="text-sm text-gray-500 mb-6">Real-time data for all logged combat events across sessions.</p>
+
+        <p id="authStatus" class="mb-4 text-center text-xs text-gray-400">Initializing...</p>
+        
+        <div id="loadingMessage" class="text-center p-8 text-indigo-500 font-medium">
+            Loading data...
+        </div>
+
+        <div id="errorMessage" class="p-4 bg-red-100 text-red-700 rounded-lg hidden"></div>
+        
+        <div id="tableWrapper" class="table-wrapper">
+            <table id="dataTable" class="min-w-full divide-y divide-gray-200 data-table rounded-lg overflow-hidden hidden">
+                <thead class="bg-gray-100">
+                    <tr>
+                        <th data-key="campaignName" class="text-xs font-semibold text-gray-600 uppercase tracking-wider rounded-tl-lg">Campaign ⇅</th>
+                        <th data-key="sessionName" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Session ⇅</th>
+                        <th data-key="sessionDate" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Date ⇅</th>
+                        <th data-key="actor" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Who Did Stat ⇅</th>
+                        <th data-key="weaponDamage" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Wpn Dmg ⇅</th>
+                        <th data-key="magicDamage" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Mag Dmg ⇅</th>
+                        <th data-key="healingAmount" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Heal ⇅</th>
+                        <th data-key="spellCastType" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Spell Type ⇅</th>
+                        <th data-key="target" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Who Received ⇅</th>
+                        <th data-key="isCrit" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Crit? ⇅</th>
+                        <th data-key="kills" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Kills ⇅</th>
+                        <th data-key="recordedBy" class="text-xs font-semibold text-gray-600 uppercase tracking-wider">Logged By (User ID) ⇅</th>
+                        <th data-key="recordedAt" class="text-xs font-semibold text-gray-600 uppercase tracking-wider rounded-tr-lg">Logged At ⇅</th>
+                    </tr>
+                </thead>
+                <tbody id="tableBody" class="bg-white divide-y divide-gray-200">
+                    <!-- Data will be inserted here -->
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, collection, query, onSnapshot, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    setLogLevel('Debug');
+
+    // Global Firebase variables
+    let db;
+    let auth;
+    let userId = null;
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+    // UI elements
+    const authStatus = document.getElementById('authStatus');
+    const loadingMessage = document.getElementById('loadingMessage');
+    const errorMessage = document.getElementById('errorMessage');
+    const dataTable = document.getElementById('dataTable');
+    const tableBody = document.getElementById('tableBody');
+    const tableHeaders = dataTable.querySelectorAll('th');
+
+    // Initial sort is by recordedAt descending
+    let currentSort = { key: 'recordedAt', direction: 'desc' };
+    let currentData = [];
+
+    // --- Utility Functions ---
+
+    /**
+     * Converts Firestore Timestamp to a readable date/time string.
+     * @param {Object} timestamp - Firestore Timestamp object.
+     * @returns {string} Formatted date string.
+     */
+    function formatTimestamp(timestamp) {
+        if (!timestamp || !timestamp.toDate) return 'N/A';
+        const date = timestamp.toDate();
+        return date.toLocaleString();
+    }
+    
+    /**
+     * Displays an error message.
+     * @param {string} message - The error message.
+     */
+    function showError(message) {
+        loadingMessage.classList.add('hidden');
+        errorMessage.textContent = `Error: ${message}`;
+        errorMessage.classList.remove('hidden');
+        dataTable.classList.add('hidden');
+    }
+
+    /**
+     * Constructs the Firestore collection path for public shared data.
+     * @returns {string} The Firestore collection path.
+     */
+    function getCollectionPath() {
+        return `artifacts/${appId}/public/data/dnd_encounters`;
+    }
+
+    // --- Data Sorting ---
+
+    /**
+     * Sorts the data array based on the current sort key and direction.
+     * @param {Array} data - The array of log entries.
+     * @returns {Array} The sorted array.
+     */
+    function sortData(data) {
+        const { key, direction } = currentSort;
+        
+        return [...data].sort((a, b) => {
+            let valA = a[key];
+            let valB = b[key];
+
+            // Handle nested Firestore Timestamp for recordedAt
+            if (key === 'recordedAt') {
+                valA = a.recordedAt?.toDate()?.getTime() || 0;
+                valB = b.recordedAt?.toDate()?.getTime() || 0;
+            }
+            // Handle numerical fields
+            if (typeof valA === 'number' && typeof valB === 'number') {
+                return direction === 'asc' ? valA - valB : valB - valA;
+            }
+            // Handle boolean (Crit?)
+            if (key === 'isCrit') {
+                valA = valA ? 1 : 0;
+                valB = valB ? 1 : 0;
+                return direction === 'asc' ? valA - valB : valB - valA;
+            }
+            // Default to string comparison (handles campaignName, sessionName, etc.)
+            const strA = String(valA || '').toLowerCase();
+            const strB = String(valB || '').toLowerCase();
+            if (strA < strB) return direction === 'asc' ? -1 : 1;
+            if (strA > strB) return direction === 'asc' ? 1 : -1;
+            return 0;
+        });
+    }
+
+    /**
+     * Handles click events on table headers for sorting.
+     * @param {Event} event - The click event.
+     */
+    function handleSort(event) {
+        const newKey = event.currentTarget.getAttribute('data-key');
+
+        if (currentSort.key === newKey) {
+            // Toggle direction
+            currentSort.direction = currentSort.direction === 'asc' ? 'desc' : 'asc';
+        } else {
+            // New key, reset to descending
+            currentSort.key = newKey;
+            currentSort.direction = 'desc';
+        }
+
+        // Re-render table with sorted data
+        renderTable(currentData);
+    }
+
+    // --- Data Rendering ---
+
+    /**
+     * Renders the data array into the HTML table body.
+     * @param {Array} data - The array of log entries.
+     */
+    function renderTable(data) {
+        currentData = data;
+        const sortedData = sortData(data);
+        tableBody.innerHTML = '';
+
+        if (sortedData.length === 0) {
+            // Updated colspan to 13
+            tableBody.innerHTML = '<tr><td colspan="13" class="text-center py-4 text-gray-500">No encounter stats logged yet.</td></tr>';
+            loadingMessage.classList.add('hidden');
+            dataTable.classList.remove('hidden');
+            return;
+        }
+
+        sortedData.forEach(entry => {
+            const row = tableBody.insertRow();
+            row.classList.add('hover:bg-indigo-50', 'transition', 'duration-150');
+
+            const cellClass = "text-sm text-gray-800";
+            
+            // Campaign Name
+            row.insertCell().innerHTML = `<span class="${cellClass} font-extrabold text-indigo-700">${entry.campaignName || '-'}</span>`;
+
+            row.insertCell().innerHTML = `<span class="${cellClass} font-semibold">${entry.sessionName}</span>`;
+            row.insertCell().innerHTML = `<span class="${cellClass}">${entry.sessionDate}</span>`;
+            row.insertCell().innerHTML = `<span class="${cellClass}">${entry.actor}</span>`;
+            row.insertCell().innerHTML = `<span class="${cellClass} text-red-600">${entry.weaponDamage}</span>`;
+            row.insertCell().innerHTML = `<span class="${cellClass} text-red-600">${entry.magicDamage}</span>`;
+            row.insertCell().innerHTML = `<span class="${cellClass} text-green-600">${entry.healingAmount}</span>`;
+            row.insertCell().innerHTML = `<span class="${cellClass} italic">${entry.spellCastType || '-'}</span>`;
+            row.insertCell().innerHTML = `<span class="${cellClass}">${entry.target}</span>`;
+            row.insertCell().innerHTML = `<span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${entry.isCrit ? 'bg-yellow-100 text-yellow-800' : 'bg-gray-100 text-gray-500'}">${entry.isCrit ? 'YES' : 'No'}</span>`;
+            row.insertCell().innerHTML = `<span class="${cellClass} font-bold text-gray-700">${entry.kills}</span>`;
+            row.insertCell().innerHTML = `<span class="text-[10px] font-mono text-gray-500">${entry.recordedBy}</span>`;
+            row.insertCell().innerHTML = `<span class="${cellClass} text-gray-500">${formatTimestamp(entry.recordedAt)}</span>`;
+        });
+
+        // Update loading/visibility
+        loadingMessage.classList.add('hidden');
+        dataTable.classList.remove('hidden');
+    }
+
+    // --- Firebase Initialization and Data Fetching ---
+
+    /**
+     * Attaches a real-time listener to the Firestore collection.
+     */
+    function setupRealtimeListener() {
+        const q = query(collection(db, getCollectionPath()));
+        
+        onSnapshot(q, (querySnapshot) => {
+            const newEntries = [];
+            querySnapshot.forEach((doc) => {
+                // Ensure data structure matches what's expected from the form
+                newEntries.push({ id: doc.id, ...doc.data() });
+            });
+            console.log(`Received ${newEntries.length} updates from Firestore.`);
+            renderTable(newEntries);
+        }, (error) => {
+            console.error("Firestore snapshot error:", error);
+            showError(`Failed to load data: ${error.message}. Ensure security rules allow read access.`);
+        });
+    }
+
+    /**
+     * Initializes Firebase and authenticates the user.
+     */
+    async function initFirebase() {
+        if (!firebaseConfig) {
+            showError("Firebase configuration is missing.");
+            authStatus.textContent = "Error: Firebase configuration not found.";
+            return;
+        }
+
+        try {
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            // 1. Set up Auth State Listener
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                    authStatus.textContent = `Authenticated User ID: ${userId}. Listening to public data collection.`;
+                    console.log("Firebase Auth Ready. User ID:", userId);
+                    setupRealtimeListener();
+                } else {
+                    userId = null;
+                    authStatus.textContent = "Authenticating...";
+                    // Wait for sign-in process below to complete
+                }
+            });
+
+            // 2. Perform Sign-in
+            if (initialAuthToken) {
+                await signInWithCustomToken(auth, initialAuthToken);
+                console.log("Signed in with custom token.");
+            } else {
+                await signInAnonymously(auth);
+                console.log("Signed in anonymously.");
+            }
+        } catch (error) {
+            console.error("Firebase initialization or sign-in failed:", error);
+            showError(`Authentication failed. Check console for details. Data access is blocked.`);
+        }
+    }
+
+    // --- Initialization on Load ---
+
+    document.addEventListener('DOMContentLoaded', () => {
+        // Attach sorting handlers
+        tableHeaders.forEach(header => {
+            header.addEventListener('click', handleSort);
+        });
+        
+        // Initialize Firebase and start listening
+        initFirebase();
+    });
+
+</script>
+
+</body>
+</html>
